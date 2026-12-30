@@ -39,19 +39,40 @@ Every unit has three modes:
 - **Verifiable certificates.** Issued only for a unit completed through sandbox checks, signed with HMAC-SHA256, and checkable by anyone at `/verify/<certificate id>`.
 - **Typing that stays instant on a slow link.** When the round trip to the sandbox is slow, typed characters are shown at once and corrected by the server's echo; the screen always ends up exactly as the server sent it. A dropped connection reconnects to the same sandbox.
 - **Simulated Docker, Kubernetes and AWS labs.** The sandbox has no network and no container runtime, so these labs run against small simulators that say what they are; see [Measured numbers](#lab-content-npm-run-labsaudit-docker-sandbox).
-- **Accounts that hold up.** Guest progress moves to the account on sign-up; password reset and email confirmation by one-time link; a reset signs out every older session; an optional public profile page; a lab of the day with a small XP bonus.
+- **Accounts that hold up.** Sign-in is Supabase Auth only. A visitor starts as an anonymous guest and keeps their progress on sign-up; password reset and email confirmation are Supabase's emails; an optional public profile page; a lab of the day with a small XP bonus.
 - **Works on a phone.** The lab switches between instructions and terminal on narrow screens.
 - **Operations built in.** Prometheus metrics, a Grafana dashboard, alert rules, liveness and readiness probes, structured logs, graceful shutdown.
 - **Scales past one server.** Student sessions live in Postgres, not in one process, so any number of gateway instances can serve them. Sandboxes run on *lab nodes*: small agents that are the only processes holding the Docker socket, found by heartbeat and filled least-loaded first. Terminals connect with single-use tickets and are routed to the node that owns the session ([ADR 0005](docs/adr/0005-lab-nodes-session-registry-terminal-routing.md), [runbook](docs/runbooks/lab-nodes.md)).
-- **Operator page.** `/admin` shows running sandboxes, the warm pool, accounts and what is configured, and can stop a sandbox. Only a signed-in platform admin can open it (role in the database; first admin via `PLATFORM_ADMIN_EMAILS` or `npm run grant-role`).
+- **Theory and Lab Studio.** Lessons and interview practice are the theory side; labs live in Lab Studio (`/lab`). A switch in the top bar moves between them.
+- **Lab IDs.** A platform admin issues IDs such as `srm-cse-0001` with passwords that are shown once (CSV download), and can reset or disable them. Students use the Lab login tab; no email is needed.
+- **Lab access policy.** `LAB_POLICY=open` (default) lets anyone signed in start a lab; `accounts` requires a Lab ID and queues students when seats are full; `slots` also requires an assigned time slot.
+- **Lab time slots and queue.** College staff set weekly patterns in the college's time zone with blackout dates, generate a semester of slots, adjust who attends and offer makeup slots. Waiting students see their position and an estimated wait. The lab page counts down to the end of a slot.
+- **Admin dashboard.** `/admin` has three tabs: **Overview** (running sandboxes, warm pool, accounts, service health, stop a sandbox), **Lab accounts**, and **Capacity and funnel** (lab servers needed per day from the slot plan, and where students drop off entering a lab). Only a platform admin can use it (role in the database; first admin via `PLATFORM_ADMIN_EMAILS` or `npm run grant-role`).
 - **Colleges and roles.** Roles (student, trainer, placement officer, college admin, platform admin) come from the database, never the token. A college admin imports a roster from CSV (dry run first); invites turn into memberships when the confirmed email signs in. Every `/api/colleges/:id/*` route is limited to that college's members, and admin actions are written to an append-only audit log.
 
 ---
 
 ## Screenshots & Demo
 
-| **Platform Dashboard** |
-| <img width="1710" height="981" alt="Screenshot 2026-08-11 at 2 56 32 AM" src="https://github.com/user-attachments/assets/80c0f1a8-cdc2-4196-8b42-5e093dd64225" /><img width="1710" height="976" alt="Screenshot 2026-08-11 at 2 56 43 AM" src="https://github.com/user-attachments/assets/15d5d276-3435-4250-a21a-5ba4905c0a66" />
+Taken from a local run with made-up accounts and PTY sandboxes.
+
+**Landing page**
+
+![Landing page](docs/images/landing.png)
+
+**Dashboard**
+
+![Learner dashboard with XP, lab of the day and the course library](docs/images/dashboard.png)
+
+**Practice lab**
+
+![Lab page with verified steps, the terminal and the system inspector](docs/images/web-terminal.png)
+
+**Admin dashboard: overview and Lab accounts**
+
+![Admin overview with sandbox, account and service numbers](docs/images/admin-overview.png)
+
+![Admin Lab accounts tab](docs/images/admin-lab-accounts.png)
 
 ---
 
@@ -69,7 +90,8 @@ graph TB
     end
 
     subgraph Gateway["API Gateway (Node.js 22 / Express)"]
-        AUTH["Auth & Security (JWT, Rate Limiting, Helmet)"]
+        AUTH["Auth & Security (Supabase token check, Roles, Rate Limits, Helmet)"]
+        LAB["Lab Access (Policy, Time Slots, Queue)"]
         MGR["Sandbox Manager (Lifecycle, Reconciliation, Limits, Reaper)"]
         POOL["Pre-Warmed Sandbox Pool (Standby Containers)"]
         GUARD["Terminal Tripwire (Command Guard)"]
@@ -79,7 +101,7 @@ graph TB
     end
 
     subgraph Worker["Worker (separate process)"]
-        JOBS["Pruning of guests and tokens, leaderboard refresh"]
+        JOBS["Pruning, Leaderboard refresh, Lab queue admission"]
     end
 
     subgraph Supa["Supabase"]
@@ -91,6 +113,7 @@ graph TB
         DOCKER["Docker Engine (Isolated Containers, Network: none)"]
         SIMS["Simulated CLIs (Docker, K8s, AWS)"]
         PTY["PTY Engine (Local Shell, Development)"]
+        NODE["Lab Nodes (remote agents holding the Docker socket)"]
     end
 
     subgraph Hub["AI Hub (Python 3.11 / Flask / Gunicorn)"]
@@ -122,6 +145,8 @@ graph TB
     POOL --> DOCKER
     DOCKER --> SIMS
     POOL --> PTY
+    MGR -->|"SANDBOX_MODE=remote"| NODE
+    LAB --> REPO
     Gateway -->|"Internal Network (REST + SSE)"| Hub
     A3 -.-> LLM_EXT
     METRICS -.-> PROM
@@ -137,7 +162,7 @@ graph TB
     style Monitoring fill:#0f172a,stroke:#10b981,color:#f8fafc
 ```
 
-The gateway owns every session, so each sandbox, terminal connection and hint request is tied to one authenticated identity (a guest token is issued on first visit; registering upgrades it in place and keeps the progress). All learner data lives in Postgres (Supabase), so the application servers are stateless: session records are persisted there and reconciled with running Docker containers across restarts, ensuring students never lose an active lab session during redeploys. The schema is plain SQL migrations (`supabase/migrations/`) applied by a small runner with checksums and an advisory lock; every table has row-level security with the browser roles locked out (proved in CI). See [ADR 0001](docs/adr/0001-postgres-schema-and-migrations.md).
+Supabase Auth signs users in (anonymous guests included); the gateway issues no tokens of its own. It verifies the Supabase access token on each request, and the browser's refresh token is kept in an HttpOnly cookie ([ADR 0003](docs/adr/0003-single-identity-supabase-auth.md)). Each sandbox, terminal connection and hint request is tied to that one identity. All learner data lives in Postgres (Supabase); session records are persisted there and reconciled with running Docker containers across restarts, so a redeploy does not drop an active lab. The schema is plain SQL migrations (`supabase/migrations/`) applied by a small runner with checksums and an advisory lock; every table has row-level security with the browser roles locked out (proved in CI). See [ADR 0001](docs/adr/0001-postgres-schema-and-migrations.md).
 
 ---
 
@@ -184,11 +209,11 @@ Each page is loaded on demand, so the terminal and diagram libraries are only do
 | What the browser downloads | Minified | Gzipped |
 | :--- | ---: | ---: |
 | App shell, needed by every page (React, router, API client, navbar) | 297 kB | 98 kB |
-| Landing page | 55 kB | 21 kB |
-| Dashboard | 23 kB | 8 kB |
+| Landing page | 112 kB | 34 kB |
+| Dashboard | 26 kB | 9 kB |
 | Lesson page (the diagram library is fetched only if the lesson has a diagram) | 15 kB | 5 kB |
 | Practice lab (includes xterm.js) | 374 kB | 97 kB |
-| All styles | 87 kB | 16 kB |
+| All styles | 144 kB | 28 kB |
 
 Before pages were split, every visitor downloaded one 902 kB script (264 kB gzipped) whichever page they opened.
 
@@ -215,18 +240,18 @@ The pool is what removes the container cold start: 164 ms down to 2 ms at the me
 | Anomaly model: hostile commands no rule covers | 3 of 10 flagged |
 | Interview scorer (rules): model answer / half of it / off-topic | 92 / 64 / 6 out of 100, in that order for all 45 questions |
 
-Retrieval, on 53 labelled questions with no unit hint given:
+Retrieval, on 53 labelled questions with no unit hint given, using the lexical rankers (BM25 + character n-grams):
 
-| | Lexical only (BM25 + character n-grams) | With the embedding ranker added |
-| :--- | ---: | ---: |
-| Right unit ranked first | 84.9% | 94.3% |
-| Right unit in the top 3 | 94.3% | 98.1% |
-| Right section ranked first | 54.9% | 60.8% |
-| Right section in the top 3 | 74.5% | 92.2% |
-| Time to produce a hint (rule-based, uncached) | p50 1.3 ms | p50 3.4 ms |
-| Hub memory | about 125 MB | about 580 MB in a container |
+| Measure | Result |
+| :--- | ---: |
+| Right unit ranked first | 84.9% |
+| Right unit in the top 3 | 96.2% |
+| Right section ranked first | 54.9% |
+| Right section in the top 3 | 78.4% |
+| Time to produce a hint (rule-based, uncached) | p50 1.3 ms |
+| Hub memory | about 125 MB (about 580 MB in a container with the embedding ranker) |
 
-The embedding ranker is a small local model (`all-MiniLM-L6-v2` through ONNX, no API key). It is optional: `pip install -r ai-hub/requirements-semantic.txt`, or the hub's Docker image, which includes it and the model file. Without it the hub uses the lexical column. The Render blueprint turns it off because the free plan does not have the memory.
+An optional embedding ranker, a small local model (`all-MiniLM-L6-v2` through ONNX, no API key), can be added with `pip install -r ai-hub/requirements-semantic.txt`, and the hub's Docker image includes it. Its scores have not been re-measured since the lessons were expanded, so none are quoted here. The Render blueprint turns it off because the free plan does not have the memory.
 
 Interview answers phrased differently from the rubric (`evals/interview_paraphrases.json`: 12 questions, each with a correct answer in other words and a confident answer that is wrong):
 
@@ -269,18 +294,11 @@ How to read these: everything is on one laptop over localhost, so there is no ne
 
 The sandbox has no network and cannot run a container runtime, a cluster or a cloud account. So the Docker, Kubernetes and AWS labs run against **simulators** (`sandbox-image/bin/docker`, `kubectl`, `aws`): small Python programs that keep state per student, print output shaped like the real tools, and say they are simulators in `docker info`, `kubectl cluster-info` and `aws --version`. `docker run -d -p $WEB_PORT:80 nginx` starts a real local web server, so `curl localhost:$WEB_PORT` answers. Every sandbox has `$WEB_PORT`, `$APP_PORT` and `$SITE_PORT` set: 8080, 9090 and 8000 in a container, and a private block of ports per shell in PTY mode, where all shells share one machine. The networking lab uses loopback only. Each rewritten check is tested both ways, failing on an empty sandbox and passing after the tasks are done, on macOS and inside the hardened container (`python -m pytest sandbox-image/tests`).
 
---- | :--- |
-| Can be done in the sandbox, with a check that fails until the work is done | 66 of 89 |
-| Need a tool the sandbox does not have (`docker`, `kubectl`, `aws`, `terraform`, `dig`, `tracepath`) | 20 |
-| Have a check that already passes on an empty sandbox | 7 |
-
-Ten units are fully sound. The Docker, Kubernetes and AWS labs need a daemon, a cluster or a cloud account that a locked-down container does not have; see [Limitations](#limitations).
-
 ---
 
 ## Sandbox security
 
-In Docker mode each learner gets a container that runs as an unprivileged user with every capability dropped, a read-only root filesystem, no network, and caps on memory (256 MB), CPU (0.5), processes (128) and disk (64 MB of tmpfs). `server/scripts/docker-check.js` tries to break each of these from inside a real container (23 checks) and runs in CI.
+In Docker mode each learner gets a container that runs as an unprivileged user with every capability dropped, a read-only root filesystem, no network, and caps on memory (256 MB), CPU (0.5), processes (128) and disk (64 MB of tmpfs). `server/scripts/docker-check.js` tries to break each of these from inside a real container (24 checks) and runs in CI.
 
 Sandboxes are bound to the identity that started them: the terminal WebSocket is refused before upgrade unless the token owns the session, and every REST route answers 404 for someone else's sandbox. A reaper destroys sandboxes after 15 idle minutes or 30 minutes in total.
 
@@ -325,10 +343,10 @@ Units are plain JSON under `server/data/units/`. Adding one needs no code: see [
 ## Technology stack
 
 - **Frontend**: React 19, Vite, xterm.js, React Router, plain CSS
-- **API gateway**: Node.js 22, Express, `ws`, `node-pty`, `dockerode`, JWT, bcrypt, helmet, express-rate-limit, pino, prom-client
+- **API gateway**: Node.js 22, Express, `ws`, `node-pty`, `dockerode`, `jsonwebtoken` (verifying Supabase tokens), helmet, express-rate-limit, pino, prom-client
 - **AI hub**: Python 3.11, Flask, gunicorn, scikit-learn (TF-IDF, Isolation Forest), a small BM25 implementation, optional sentence embeddings (fastembed, ONNX), optional Anthropic SDK
 - **Storage**: Postgres (Supabase) through an async repository layer (a Postgres implementation and an in-memory one sharing one contract test suite), versioned SQL migrations, a background worker for housekeeping, Supabase Auth for sign-in. Without `DATABASE_URL` the gateway keeps data in memory (development only; production refuses to start without it).
-- **Testing**: Jest and supertest (362 tests, and the same suite re-run against real Postgres in CI, plus migration, schema, repository-contract and data-import tests), pytest (316 for the AI hub, 97 for the lab simulators), an end-to-end script that plays a learner over HTTP and WebSocket (56 checks), and Playwright browser tests (120 checks, including typing on a slow connection and a phone-sized screen)
+- **Testing**: Jest and supertest (572 tests, 19 of which need Postgres and are skipped without it; CI also runs the suite against real Postgres), Node's test runner for the client (34), pytest (346 for the AI hub, 97 for the lab simulators), an end-to-end script that plays a learner over HTTP and WebSocket (57 checks), and Playwright browser tests (128 checks, including typing on a slow connection and a phone-sized screen)
 - **Operations**: Docker Compose, Kubernetes manifests, Prometheus, Grafana, GitHub Actions
 
 There is no MongoDB, vector database or agent framework in this project. Retrieval is lexical with an optional embedding ranker held in memory, and the "agents" are plain Python classes called in order.
@@ -409,7 +427,7 @@ See the complete AWS instance sizing, security group configurations, and runbook
 ```bash
 cd server
 npm run lint                              # oxlint
-npm test                                  # 312 tests, including real shells over node-pty
+npm test                                  # includes real shells over node-pty
 npm run test:coverage                     # the same, and fails under the coverage floor in package.json
 npm audit --omit=dev --audit-level=high   # known vulnerabilities in what ships
 npm run labs:validate                     # structure of every unit
@@ -422,12 +440,12 @@ node scripts/loadtest.js http://localhost:4000 --students 25 --seconds 60
 cd ../ai-hub
 pip install -r requirements-dev.txt
 ruff check . ../sandbox-image             # lint (rules in ruff.toml at the repository root)
-python -m pytest tests -q                 # 316 tests (add --cov=agents --cov=app --cov=pipeline for coverage)
+python -m pytest tests -q                 # the hub (add --cov=agents --cov=app --cov=pipeline for coverage)
 python evals/run_eval.py --check          # quality gates, also run in CI
 pip-audit -r requirements.txt             # known vulnerabilities in the hub's packages
 
 cd ..
-python -m pytest sandbox-image/tests -q   # 97 tests: the lab simulators and every rewritten lab check
+python -m pytest sandbox-image/tests -q   # the lab simulators and every rewritten lab check
 
 cd client
 npm run lint && npm test && npm run build
@@ -440,23 +458,24 @@ npm run e2e                               # real browser against a throwaway sta
 
 | Job | What fails the build |
 | :--- | :--- |
-| Gateway | lint (oxlint), any of the backend tests, coverage under the floor (85% statements, 77% branches; today 89% and 82%), malformed lab content |
+| Gateway | lint (oxlint), any of the backend tests, coverage under the floor (85% statements, 77% branches; today about 90% and 80%), malformed lab content |
 | AI hub | lint (ruff), any test, coverage under 90% (today 97%), the course index out of date, the lab simulator tests, or a quality gate: an answer leak in any of 2,403 hints, a retrieval or scanner regression, a stuck-student case |
-| Client | lint, the local-echo unit tests, the production build |
+| Client | lint, the client unit tests, the production build |
+| Database | a migration or row-level security check, the backend tests against real Postgres, an invalid Compose file, the backup and restore drill |
 | Security | a high or critical vulnerability in what ships (`npm audit`, `pip-audit`), a secret anywhere in the history (gitleaks). Infrastructure files are scanned for risky settings and reported, not gated |
-| Browser | any of the 120 browser checks; screenshots and server logs are kept for a week when it fails |
+| Browser | any of the 128 browser checks; screenshots and server logs are kept for a week when it fails |
 | Docker | a critical, fixable vulnerability in any of the four images (Trivy), a sandbox break-out check, a lab step that cannot be done or passes without work (all 89, in a real container), the simulator tests inside the hardened container, the end-to-end journey |
 | Deploy | runs only on `main`, only after every job above passed |
 
 `codeql.yml` adds weekly and per-change code scanning for the JavaScript and Python source. Every third-party action is pinned to a commit hash.
 
-Two honest notes. Most of this was added after the workflow last ran on GitHub, so until the first green run it is checked only by a workflow linter (`actionlint`) and by running the same commands locally. And the deploy job does nothing until you give it deploy hooks (see [Deploying](#deploying)); until then Render and Vercel still deploy every push on their own.
+One honest note: the deploy job does nothing until you give it deploy hooks (see [Deploying](#deploying)); until then Render and Vercel still deploy every push on their own.
 
 ---
 
 ## Deploying
 
-- **Client (Vercel or any static host).** Set `VITE_API_URL` to the gateway's public URL at build time. It is compiled into the bundle and into the page's Content-Security-Policy; without it the browser will only talk to `localhost:4000`.
+- **Client (Vercel or any static host).** Set `VITE_API_URL` to the gateway's public URL at build time. It is compiled into the bundle and into the page's Content-Security-Policy; without it the browser will only talk to `localhost:4000`. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` (the publishable key) too; sign-in needs them.
 - **Gateway.** Needs `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` and `CERT_SECRET` (it refuses to start in production without them), plus `SUPABASE_SECRET_KEY` to make Lab IDs. Set `CORS_ORIGINS` to the client's URL and `DATABASE_URL` to a Postgres (required in production; see `docs/BACKUP_AND_RESTORE.md`).
 - **Put the gateway near its students.** Every terminal keystroke is a round trip to it. Measured from India, a gateway in Render's Oregon region took 0.3 to 1.1 s to answer a trivial request. Local echo hides that for typing, but command output still waits for the network.
 - **Render (`render.yaml`).** A demo deployment: sandboxes are PTY shells inside the gateway's container, and without `DATABASE_URL` accounts live only in memory. The blueprint asks for the Singapore region. Render cannot move an existing service, so changing region means creating new services from the blueprint and pointing `VITE_API_URL` at the new URL.
@@ -468,7 +487,7 @@ Two honest notes. Most of this was added after the workflow last ran on GitHub, 
   This provisions the complete production stack with automatic Let's Encrypt TLS (Caddy), Supabase Postgres persistence with migrations and pre-deploy backups, a background worker, container session reconciliation, and zero-exposure internal network isolation for the AI Hub. See full details in [docs/PRODUCTION_DEPLOYMENT.md](docs/PRODUCTION_DEPLOYMENT.md).
 - **Kubernetes (`k8s/`).** Runs the gateway unprivileged with PTY sandboxes inside the pod; a demo, for the same reason as Render. Create the secret from `k8s/secret.example.yaml` first.
 
-Optional gateway settings (all in `server/.env.example`):
+Gateway settings (most are listed in `server/.env.example`):
 
 | Variable | What it turns on | Without it |
 | :--- | :--- | :--- |
@@ -479,6 +498,7 @@ Optional gateway settings (all in `server/.env.example`):
 | `APP_URL` | The web app's address | `CLIENT_URL`, else `http://localhost:5173` |
 | `PLATFORM_ADMIN_EMAILS` | Comma-separated confirmed emails that are platform admins (the first operator) | Admins are only those granted with `npm run grant-role` |
 | `SANDBOX_MODE` | `pty`, `docker`, or `remote` (sandboxes on lab nodes; the gateway needs no Docker socket) | `pty` |
+| `LAB_POLICY` | `accounts` or `slots` restricts who may start a lab (see [What it does](#what-it-does)) | `open` |
 | `NODE_TOKEN` | Shared secret between the gateway and lab node agents (32+ characters; required with `remote`) | none |
 | `NODE_ID`, `NODE_CAPACITY`, `NODE_BASE_URL`, `GATEWAY_URL` | On a lab node: its name, how many sandboxes it runs, where the gateway reaches it, where it sends heartbeats | `local`, 50, `http://localhost:7000`, none |
 | `SANDBOX_RUNTIME` | Docker runtime for sandboxes, e.g. `runsc` for gVisor (the agent refuses to start if it is not installed) | Docker default (`runc`) |
@@ -495,10 +515,11 @@ On the AI hub, `ANTHROPIC_API_KEY` or `GROQ_API_KEY` switches hint writing and i
 
 - **The Docker, Kubernetes and AWS labs use simulators, not the real tools.** They cover the commands the labs teach and refuse anything else with a clear message. They teach the workflow and the output; they are not a cluster.
 - **PTY mode is not a sandbox.** Do not expose it to people you do not trust. (Each PTY shell does get its own block of ports for the labs, so students no longer collide on `-p 8080:80`; that is convenience, not isolation.)
-- **Single-node gateway host.** Sessions are persisted in Postgres and reconciled with running Docker containers across server restarts. The gateway supports process role separation via `SERVICE_ROLE=api|terminal|all` so WebSocket terminal streaming can be decoupled from the REST API. Multi-node clustering across multiple physical hosts requires a network database and distributed pub/sub.
+- **Multi-server is tested, not measured.** Lab nodes and two gateways sharing one database are covered by automated tests, but the load figures above are for one machine and the default Compose files run one host.
+- **A disabled Lab ID keeps read access briefly.** It cannot sign in again or start a lab, but an access token it already holds still reads pages until it expires (15 minutes).
 - **Sign-in emails come from Supabase.** Confirmation and password-reset emails are sent by Supabase Auth, so its email settings (a custom SMTP sender for real volume) are configured in the Supabase dashboard, not here.
 - **Typing lag depends on where the gateway runs.** Every keystroke is a round trip. Local echo hides it when the round trip is over 50 ms, but output still arrives at network speed; deploy the gateway near its students.
-- **Section-level retrieval is still imperfect.** With the embedding ranker the right section is ranked first only 61% of the time (in the top 3: 92%). Without it, on a small host, it is 55% and 75%.
+- **Section-level retrieval is still imperfect.** With the lexical rankers the right section is ranked first only 55% of the time (in the top 3: 78%).
 - **The default interview scorer matches words, not meaning.** A correct answer phrased differently from the key points scores about 21 out of 100. The fix that works is the LLM judge, which needs an API key and has not been measured against a live model. Embeddings were measured and do not fix it.
 - **The LLM mentor is untested against a live model**, including streamed answers. Its request shape, the leak check on streamed text and every failure path are tested with stand-ins.
 - **Load tested only up to its own limit, on one laptop.** 25 students for a minute, over localhost. More students, a small cloud instance and long runs are unmeasured.
