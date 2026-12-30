@@ -162,7 +162,7 @@ graph TB
     style Monitoring fill:#0f172a,stroke:#10b981,color:#f8fafc
 ```
 
-Supabase Auth signs users in (anonymous guests included); the gateway issues no tokens of its own. It verifies the Supabase access token on each request, and the browser's refresh token is kept in an HttpOnly cookie ([ADR 0003](docs/adr/0003-single-identity-supabase-auth.md)). Each sandbox, terminal connection and hint request is tied to that one identity. All learner data lives in Postgres (Supabase); session records are persisted there and reconciled with running Docker containers across restarts, so a redeploy does not drop an active lab. The schema is plain SQL migrations (`supabase/migrations/`) applied by a small runner with checksums and an advisory lock; every table has row-level security with the browser roles locked out (proved in CI). See [ADR 0001](docs/adr/0001-postgres-schema-and-migrations.md).
+Supabase Auth signs users in (anonymous guests included); the gateway issues no tokens of its own. It verifies the Supabase access token on each request, and the browser's refresh token is kept in an HttpOnly cookie ([ADR 0003](docs/adr/0003-single-identity-supabase-auth.md)). Each sandbox, terminal connection and hint request is tied to that one identity. All learner data lives in Postgres (Supabase); session records are persisted there too. A normal restart or redeploy of a gateway that runs its own sandboxes ends the running labs. With lab nodes (`SANDBOX_MODE=remote`) they stay up through a gateway restart; after a crash, containers that are still alive and within their time limits are re-attached. The schema is plain SQL migrations (`supabase/migrations/`) applied by a small runner with checksums and an advisory lock; every table has row-level security with the browser roles locked out (proved in CI). See [ADR 0001](docs/adr/0001-postgres-schema-and-migrations.md).
 
 ---
 
@@ -414,7 +414,7 @@ sudo ./scripts/deploy-ec2.sh
 This single command provisions:
 - **Automatic TLS**: Caddy edge proxy issuing and renewing free Let's Encrypt certificates on ports 80/443.
 - **WebSocket Streaming**: Long-lived terminal tunnels with zero timeouts and low-latency keystroke echoes.
-- **Session Reconciliation**: Server restarts or deployments do not drop students' running containers; the orchestrator automatically re-attaches to live containers and restores session records from Postgres.
+- **Session Reconciliation**: After a crash, the gateway re-attaches to containers that are still alive and within their time limits, using the session records in Postgres. A planned restart or redeploy ends running labs in this single-host setup, so deploy outside lab hours.
 - **Network Isolation**: The AI Hub runs on an internal Docker network with zero public port exposure.
 - **Zero-Touch Boot**: Configures `opsacademy.service` in systemd for automatic startup on EC2 reboot.
 
@@ -484,7 +484,7 @@ One honest note: the deploy job does nothing until you give it deploy hooks (see
   ```bash
   sudo ./scripts/deploy-ec2.sh
   ```
-  This provisions the complete production stack with automatic Let's Encrypt TLS (Caddy), Supabase Postgres persistence with migrations and pre-deploy backups, a background worker, container session reconciliation, and zero-exposure internal network isolation for the AI Hub. See full details in [docs/PRODUCTION_DEPLOYMENT.md](docs/PRODUCTION_DEPLOYMENT.md).
+  This provisions the complete production stack with automatic Let's Encrypt TLS (Caddy), Supabase Postgres persistence with migrations and pre-deploy backups, a background worker, session reconciliation after a crash, and zero-exposure internal network isolation for the AI Hub. See full details in [docs/PRODUCTION_DEPLOYMENT.md](docs/PRODUCTION_DEPLOYMENT.md).
 - **Kubernetes (`k8s/`).** Runs the gateway unprivileged with PTY sandboxes inside the pod; a demo, for the same reason as Render. Create the secret from `k8s/secret.example.yaml` first.
 
 Gateway settings (most are listed in `server/.env.example`):
